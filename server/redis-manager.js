@@ -10,6 +10,8 @@ import { createClient } from 'redis'
 class RedisManager {
     constructor() {
         this.client = null
+        this.subClient = null
+        this.subscribedChannels = new Set()
         this.connected = false
         this.cache = new Map() // Fallback in-memory cache
         this.init()
@@ -39,7 +41,10 @@ class RedisManager {
                 this.connected = true
             })
 
-            await this.client.connect()
+            this.subClient = this.client.duplicate()
+            this.subClient.on('error', () => {})
+
+            await Promise.all([this.client.connect(), this.subClient.connect()])
         } catch (error) {
             console.log('⚠ Redis not available - using in-memory cache fallback')
             this.connected = false
@@ -156,12 +161,41 @@ class RedisManager {
         return this.connected
     }
 
+  
+    async publish(channel, payload) {
+        if (!this.connected) return
+        try {
+            await this.client.publish(channel, JSON.stringify(payload))
+        } catch (error) {
+            console.error('Redis publish error:', error.message)
+        }
+    }
+    async subscribe(channel, handler) {
+        if (!this.connected || !this.subClient || this.subscribedChannels.has(channel)) return
+        try {
+            this.subscribedChannels.add(channel)
+            await this.subClient.subscribe(channel, (message) => {
+                try {
+                    handler(JSON.parse(message))
+                } catch (err) {
+                    console.error('Redis message parse error:', err.message)
+                }
+            })
+        } catch (error) {
+            this.subscribedChannels.delete(channel)
+            console.error('Redis subscribe error:', error.message)
+        }
+    }
+
     /**
      * Close connection
      */
     async close() {
         if (this.client && this.connected) {
             await this.client.quit()
+        }
+        if (this.subClient && this.connected) {
+            await this.subClient.quit()
         }
     }
 }
