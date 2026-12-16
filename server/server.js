@@ -29,6 +29,30 @@ const executionEngine = new ExecutionEngine()
 // In-memory storage (fallback if Redis not available)
 const rooms = new Map()
 
+const INSTANCE_ID = process.env.INSTANCE_ID || `srv-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
+
+function buildOperations(oldText, newText) {
+    if (oldText === newText) return []
+    let start = 0
+    while (start < oldText.length && start < newText.length && oldText[start] === newText[start]) {
+        start++
+    }
+    let oldEnd = oldText.length
+    let newEnd = newText.length
+    while (oldEnd > start && newEnd > start && oldText[oldEnd - 1] === newText[newEnd - 1]) {
+        oldEnd--
+        newEnd--
+    }
+    const ops = []
+    if (oldEnd > start) {
+        ops.push({ type: 'delete', position: start, length: oldEnd - start })
+    }
+    if (newEnd > start) {
+        ops.push({ type: 'insert', position: start, content: newText.slice(start, newEnd) })
+    }
+    return ops
+}
+
 // Helper to get or create room
 function getRoom(roomId) {
     if (!rooms.has(roomId)) {
@@ -53,6 +77,26 @@ io.on('connection', (socket) => {
 
         const room = getRoom(roomId)
 
+        const savedState = await redisManager.getDocument(roomId)
+        if (savedState && room.version === 0) {
+            room.document = savedState.document ?? room.document
+            room.version = savedState.version ?? room.version
+            room.operations = await redisManager.getOperations(roomId)
+        }
+
+        await redisManager.subscribe(`room:${roomId}`, (event) => {
+            if (event.instanceId === INSTANCE_ID) return
+            room.document = event.code
+            room.version = event.version
+            if (event.operation) room.operations.push(event.operation)
+            io.to(roomId).emit('code-change', {
+                code: event.code,
+                operation: event.operation,
+                version: event.version,
+                userId: event.userId
+            })
+        })
+
         // Add user to room
         room.users.push({
             ...user,
@@ -70,17 +114,46 @@ io.on('connection', (socket) => {
         socket.to(roomId).emit('users-update', room.users)
     })
 
-    // Handle code changes
-    socket.on('code-change', ({ roomId, code, userId }) => {
+    // Handle code changes via OT engine and Redis Pub/Sub
+    socket.on('code-change', async ({ roomId, code, operation, baseVersion, userId }) => {
         const room = getRoom(roomId)
+        const incomingOps = operation ? [operation] : buildOperations(room.document, code ?? '')
+        const concurrentOps = (typeof baseVersion === 'number' && baseVersion < room.version)
+            ? room.operations.slice(baseVersion)
+            : []
 
-        // Update document
-        room.document = code
-        room.version++
+        let lastOp = null
+        for (const op of incomingOps) {
+            const transformed = concurrentOps.length > 0
+                ? otEngine.transformAgainstOperations(op, concurrentOps)
+                : op
+
+            if (otEngine.validate(transformed, room.document.length)) {
+                room.document = otEngine.apply(room.document, transformed)
+                room.operations.push(transformed)
+                room.version++
+                lastOp = transformed
+                await redisManager.addOperation(roomId, transformed)
+            }
+        }
+
+        if (incomingOps.length === 0) {
+            room.version++
+        }
+
+        await redisManager.setDocument(roomId, { document: room.document, version: room.version })
+        await redisManager.publish(`room:${roomId}`, {
+            instanceId: INSTANCE_ID,
+            code: room.document,
+            operation: lastOp,
+            version: room.version,
+            userId
+        })
 
         // Broadcast to all other clients in the room
         socket.to(roomId).emit('code-change', {
-            code,
+            code: room.document,
+            operation: lastOp,
             version: room.version,
             userId
         })
@@ -140,12 +213,10 @@ app.get('/health', (req, res) => {
 httpServer.listen(PORT, () => {
     console.log(`
   ⚡ SyncCode Server Running
-  ━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ─────────────────────────
   Port:    ${PORT}
   Health:  http://localhost:${PORT}/health
   Status:  Ready for connections
-  ━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ─────────────────────────
   `)
 })
-
-export default app
