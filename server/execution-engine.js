@@ -129,6 +129,7 @@ class ExecutionEngine {
                 HostConfig: {
                     Binds: binds,
                     Memory: 512 * 1024 * 1024, // 512MB
+                    NanoCpus: 500000000,
                     NetworkMode: 'none',
                     AutoRemove: false
                 },
@@ -142,6 +143,7 @@ class ExecutionEngine {
                 HostConfig: {
                     Binds: binds,
                     Memory: 512 * 1024 * 1024, // 512MB
+                    NanoCpus: 500000000,
                     NetworkMode: 'none',
                     AutoRemove: false
                 },
