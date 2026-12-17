@@ -48,7 +48,8 @@ function buildOperations(oldText, newText) {
         ops.push({ type: 'delete', position: start, length: oldEnd - start })
     }
     if (newEnd > start) {
-        ops.push({ type: 'insert', position: start, content: newText.slice(start, newEnd) })
+        const content = newText.slice(start, newEnd)
+            ops.push({ type: 'insert', position: start, content, length: content.length })
     }
     return ops
 }
@@ -117,7 +118,15 @@ io.on('connection', (socket) => {
     // Handle code changes via OT engine and Redis Pub/Sub
     socket.on('code-change', async ({ roomId, code, operation, baseVersion, userId }) => {
         const room = getRoom(roomId)
-        const incomingOps = operation ? [operation] : buildOperations(room.document, code ?? '')
+        const normalizedOp = operation
+            ? {
+                ...operation,
+                length: operation.type === 'insert'
+                     ? (operation.length ?? (operation.content ? operation.content.length : 0))
+                    : (operation.length ?? 0)
+            }
+            : null
+        const incomingOps = normalizedOp ? [normalizedOp] : buildOperations(room.document, code ?? '')        
         const concurrentOps = (typeof baseVersion === 'number' && baseVersion < room.version)
             ? room.operations.slice(baseVersion)
             : []
